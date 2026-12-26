@@ -7,8 +7,8 @@ export const SIM_VERT = /* glsl */ `
   }
 `;
 
-// Fast, high-quality 3D Simplex Noise + Divergence-Free Curl Noise
-const CURL_NOISE_GLSL = /* glsl */ `
+// Smooth 3D Simplex Noise + Divergence-Free Curl Noise (bounded low-amplitude use only)
+const SIMPLEX_CURL_GLSL = /* glsl */ `
   vec4 permute(vec4 x) {
     return mod(((x * 34.0) + 1.0) * x, 289.0);
   }
@@ -73,217 +73,155 @@ const CURL_NOISE_GLSL = /* glsl */ `
   }
 
   vec3 snoiseVec3(vec3 x) {
-    float s  = snoise(x);
-    float s1 = snoise(vec3(x.y - 19.1, x.z + 33.4, x.x + 47.2));
-    float s2 = snoise(vec3(x.z + 74.2, x.x - 124.5, x.y + 99.4));
-    return vec3(s, s1, s2);
+    return vec3(
+      snoise(x),
+      snoise(vec3(x.y - 19.1, x.z + 33.4, x.x + 47.2)),
+      snoise(vec3(x.z + 74.2, x.x - 124.5, x.y + 99.4))
+    );
   }
 
   vec3 curlNoise(vec3 p) {
-    const float e = 0.08;
-    vec3 dx = vec3(e, 0.0, 0.0);
-    vec3 dy = vec3(0.0, e, 0.0);
-    vec3 dz = vec3(0.0, 0.0, e);
-
-    vec3 px0 = snoiseVec3(p - dx);
-    vec3 px1 = snoiseVec3(p + dx);
-    vec3 py0 = snoiseVec3(p - dy);
-    vec3 py1 = snoiseVec3(p + dy);
-    vec3 pz0 = snoiseVec3(p - dz);
-    vec3 pz1 = snoiseVec3(p + dz);
+    const float e = 0.09;
+    vec3 px0 = snoiseVec3(p - vec3(e, 0.0, 0.0));
+    vec3 px1 = snoiseVec3(p + vec3(e, 0.0, 0.0));
+    vec3 py0 = snoiseVec3(p - vec3(0.0, e, 0.0));
+    vec3 py1 = snoiseVec3(p + vec3(0.0, e, 0.0));
+    vec3 pz0 = snoiseVec3(p - vec3(0.0, 0.0, e));
+    vec3 pz1 = snoiseVec3(p + vec3(0.0, 0.0, e));
 
     float x = py1.z - py0.z - pz1.y + pz0.y;
     float y = pz1.x - pz0.x - px1.z + px0.z;
     float z = px1.y - px0.y - py1.x + py0.x;
-
     return normalize(vec3(x, y, z) + vec3(1e-5));
   }
 `;
 
-// Velocity FBO shader — Igloo.inc style spring-damper + curl-noise ribbons + cursor vortex + idle energy sweep
+// SYSTEM A — BOUNDED DISPLACEMENT VELOCITY SHADER
+// Architecture: currentPosition = originalPosition + boundedDisplacement
+// - Stores DISPLACEMENT (relative to rest), NEVER unbounded absolute position.
+// - NO positive feedback loop between energy and spring/curl force.
+// - Every particle stays permanently anchored to its silhouette reference point.
 export const VEL_SIM_FRAG = /* glsl */ `
   precision highp float;
 
-  uniform sampler2D uPosTex;
-  uniform sampler2D uVelTex;
-  uniform sampler2D uRestTex;
-  uniform sampler2D uAttrTex;
-  uniform sampler2D uNormTex;
+  uniform sampler2D uDispTex;  // xyz = bounded displacement from rest, w = energy (0..1)
+  uniform sampler2D uVelTex;   // xyz = velocity, w = phase
+  uniform sampler2D uRestTex;  // xyz = permanent reference position, w = active flag (1 or 0)
+  uniform sampler2D uAttrTex;  // x = lum, y = size, z = rimWeight, w = seed
+  uniform sampler2D uNormTex;  // xyz = surface normal, w = faceStability
 
   uniform float uTime;
   uniform float uDt;
-  uniform vec3 uMousePos;       // local portrait coordinates
-  uniform vec3 uMouseVel;       // local mouse velocity
-  uniform float uMouseActive;   // 0..1 when cursor is moving / hovering near portrait
-  uniform vec3 uBurstPos;       // click/tap burst position
-  uniform float uBurstPower;    // decaying 1..0 impulse
-  uniform float uIntro;         // 0 = dispersed cloud, 1 = fully formed portrait
-  uniform float uScrollScatter; // 0..1 gentle scatter on scroll
+  uniform vec3 uMousePos;
+  uniform vec3 uMouseVel;
+  uniform float uMouseActive;
+  uniform vec3 uRipplePos;
+  uniform float uRipplePower;
 
   varying vec2 vUv;
 
-  ${CURL_NOISE_GLSL}
+  ${SIMPLEX_CURL_GLSL}
 
   void main() {
-    vec4 posData  = texture2D(uPosTex, vUv);
-    vec4 velData  = texture2D(uVelTex, vUv);
     vec4 restData = texture2D(uRestTex, vUv);
+    if (restData.w < 0.5) {
+      gl_FragColor = vec4(0.0);
+      return;
+    }
+
+    vec4 dispData = texture2D(uDispTex, vUv);
+    vec4 velData  = texture2D(uVelTex, vUv);
     vec4 attrData = texture2D(uAttrTex, vUv);
     vec4 normData = texture2D(uNormTex, vUv);
 
-    vec3 pos  = posData.xyz;
-    float energy = posData.w;
+    vec3 disp = dispData.xyz;
     vec3 vel  = velData.xyz;
     float phase = velData.w;
 
     vec3 rest = restData.xyz;
-    float layer = restData.w;      // 0 = surface, 1 = halo, 2 = ambient dust
-    float rimW  = attrData.z;
-    float seed  = attrData.w;
-    vec3 surfN  = normData.xyz;
-    float faceMask = normData.w;
+    float rimW = attrData.z;
+    float seed = attrData.w;
+    vec3 surfN = normData.xyz;
+    float faceStab = normData.w;
 
-    float dt = clamp(uDt, 0.004, 0.032);
-    float introEase = smoothstep(0.0, 1.0, uIntro);
+    float dt = clamp(uDt, 0.004, 0.028);
 
-    // 1. Target rest position with very gentle living float for halo/dust layers
-    vec3 target = rest;
-    if (layer > 0.5 && layer < 1.5) {
-      // Halo particles gently breathe along silhouette edge
-      float t = uTime * 0.55 + seed * 6.2831;
-      target += vec3(sin(t), cos(t * 0.85), sin(t * 0.6)) * 0.011;
-    } else if (layer >= 1.5) {
-      // Ambient void dust drifts gracefully upward and sideways
-      float t = uTime * 0.24 + seed * 6.2831;
-      target += vec3(
-        sin(t * 0.9 + rest.y * 4.0) * 0.042,
-        cos(t * 0.65 + rest.x * 3.0) * 0.038 + sin(uTime * 0.18 + seed * 12.0) * 0.018,
-        sin(t * 0.5) * 0.035
-      );
+    // 1. Subtle low-amplitude harmonic surface target offset (sculpture gently breathes)
+    // Face center barely moves (~0.001) so eyes/nose/lips remain razor sharp.
+    float t = uTime * 0.65 + seed * 6.283185;
+    float idleAmp = mix(0.0028, 0.0009, faceStab) + rimW * 0.0026;
+    vec3 microWave = curlNoise(rest * 3.1 + vec3(uTime * 0.14, -uTime * 0.11, 0.0));
+    vec3 targetDisp = microWave * idleAmp + vec3(sin(t) * 0.0005, cos(t * 0.85) * 0.0005, 0.0);
+
+    // 2. Gentle traveling edge shimmer wave (subtle diagonal sheen every 5.4s)
+    // Only nudges the outer silhouette rim slightly — keeps face completely stable!
+    float waveT = fract(uTime / 5.4);
+    float wavePos = mix(-0.85, 0.85, waveT);
+    float waveCoord = rest.x * 0.72 + rest.y * 0.69;
+    float waveBand = exp(-pow((waveCoord - wavePos) / 0.12, 2.0)) * sin(waveT * 3.14159265);
+    float edgeMask = clamp(rimW * 1.1 + (1.0 - faceStab) * 0.35, 0.0, 1.0);
+    if (waveBand > 0.02) {
+      vec3 edgeOut = normalize(vec3(rest.x, rest.y * 0.35 + 0.12, 0.35) + vec3(1e-4));
+      targetDisp += (edgeOut * 0.65 + microWave * 0.35) * waveBand * edgeMask * 0.0075;
     }
 
-    // Subtle scroll scatter when user scrolls down
-    if (uScrollScatter > 0.001) {
-      vec3 scCurl = curlNoise(rest * 3.2 + vec3(0.0, uTime * 0.25, seed * 2.0));
-      target += scCurl * uScrollScatter * (0.28 + 0.35 * (1.0 - faceMask * 0.4));
-    }
+    // 3. ALWAYS-STRONG damped spring returning directly to targetDisp (ZERO weakening!)
+    float springK = mix(22.0, 34.0, faceStab) * mix(1.0, 0.78, rimW);
+    vec3 acc = (targetDisp - disp) * springK;
 
-    vec3 acc = vec3(0.0);
-
-    // 2. Spring-damper back to exact silhouette (stronger on face for crisp identity)
-    float springK = 14.5;
-    if (layer > 0.5 && layer < 1.5) {
-      springK = 8.0;
-    } else if (layer >= 1.5) {
-      springK = 3.2;
-    } else {
-      springK = mix(13.0, 21.0, faceMask);
-    }
-    // Softer return when actively settling out of an energetic burst
-    springK *= mix(1.0, 0.42, clamp(energy * 0.9, 0.0, 1.0));
-    springK *= mix(0.28, 1.0, introEase);
-
-    vec3 toHome = target - pos;
-    acc += toHome * springK;
-
-    // 3. Autonomous cinematic energy wave (keeps silhouette alive even when idle)
-    // Gentle diagonal sweeping ribbon brushing edges, hair crest, and blazer shoulders
-    float wavePeriod = 4.6;
-    float waveT = fract(uTime / wavePeriod);
-    float wavePos = mix(-0.92, 0.92, waveT);
-    float waveCoord = rest.x * 0.78 + rest.y * 0.62;
-    float waveBand = exp(-pow((waveCoord - wavePos) / 0.145, 2.0));
-    // Fade wave in/out smoothly and focus on hair, edges, and shoulders (keep face crisp!)
-    float waveEnvelope = sin(waveT * 3.14159265);
-    float edgeBias = mix(0.18, 1.0, clamp(rimW * 1.45 + smoothstep(0.14, 0.50, rest.y) * 0.75 + (1.0 - faceMask) * 0.55, 0.0, 1.0));
-    float idleWave = waveBand * waveEnvelope * edgeBias * introEase;
-
-    if (idleWave > 0.015 && layer < 1.5) {
-      vec3 waveCurl = curlNoise(pos * 4.4 + vec3(uTime * 0.32, -uTime * 0.24, seed * 0.8));
-      // Slight gentle outward peel along silhouette rim
-      vec3 outward = normalize(vec3(rest.x, rest.y * 0.45 + 0.15, 0.45) + 1e-4);
-      acc += (waveCurl * 0.78 + outward * 0.36) * idleWave * (layer > 0.5 ? 2.6 : 1.05) * (0.45 + 0.55 * (1.0 - faceMask));
-    }
-
-    // 4. Micro living shimmer drift on resting rim particles (never flickers face)
-    if (layer > 0.5 && layer < 1.5) {
-      vec3 microC = curlNoise(pos * 5.2 + vec3(0.0, uTime * 0.22, 0.0));
-      acc += microC * 0.24 * introEase;
-    }
-
-    // 5. Cursor sweep & swirl vortex (Igloo.inc signature motion!)
-    float mouseSpeed = length(uMouseVel.xy);
-    float effActive = uMouseActive * introEase;
-    if (effActive > 0.001) {
-      vec3 dVec = pos - uMousePos;
-      // Use mostly XY proximity with generous Z reach so particles lift cleanly in 3D
+    // 4. Controlled, localized cursor ripple (gentle liquid-silver sculpture response)
+    float mSpeed = min(length(uMouseVel.xy), 1.6);
+    if (uMouseActive > 0.01) {
+      vec3 dVec = rest - uMousePos;
       float distXY = length(dVec.xy);
-      float radius = 0.21 + min(mouseSpeed * 0.08, 0.09);
-      float influence = exp(-pow(distXY / radius, 2.0)) * effActive;
-
-      if (influence > 0.004) {
-        vec3 dir = normalize(vec3(dVec.xy, 0.18 + 0.25 * surfN.z) + vec3(1e-4));
-        // Cohesive curl-noise ribbon along cursor wake
-        vec3 cFlow = curlNoise(pos * 3.8 + vec3(uTime * 0.55, uTime * 0.35, seed * 0.5));
-        // Perpendicular swirl around cursor vector
-        vec3 swirl = normalize(vec3(-dVec.y, dVec.x, 0.22) + vec3(1e-4));
-        // Directional push from cursor movement velocity
-        vec3 pushDir = uMouseVel * 2.1;
-
-        float strength = (2.4 + mouseSpeed * 12.5);
-        // Individual variance creates wispy layered strands instead of a solid sphere cutout
-        float strandVar = 0.45 + 0.95 * fract(seed * 7.31);
-        vec3 force = dir * (strength * 0.48)
-                   + pushDir * (1.25 + 0.55 * strandVar)
-                   + swirl * (strength * 0.28)
-                   + cFlow * (strength * 0.92);
-
-        acc += force * influence * strandVar;
+      float radius = 0.145;
+      float inf = smoothstep(radius, 0.0, distXY) * uMouseActive;
+      if (inf > 0.005) {
+        vec3 radial = normalize(vec3(dVec.xy, 0.25 + surfN.z * 0.35) + vec3(1e-4));
+        vec3 swirl  = normalize(vec3(-dVec.y, dVec.x, 0.15) + vec3(1e-4));
+        vec3 cDir   = curlNoise(rest * 4.0 + vec3(uTime * 0.45, seed * 0.4, 0.0));
+        // Face receives softer displacement than hair/shoulders/rim to preserve identity
+        float zoneScale = mix(1.0, 0.46, faceStab) * (1.0 + rimW * 0.45);
+        float forceMag = (0.28 + mSpeed * 0.55) * inf * zoneScale;
+        acc += (radial * 0.38 + swirl * 0.26 + cDir * 0.36) * forceMag * 2.1;
+        acc += uMouseVel * inf * zoneScale * 0.52;
       }
     }
 
-    // 6. Click / Tap radial curl shockwave burst
-    if (uBurstPower > 0.005) {
-      vec3 bVec = pos - uBurstPos;
-      float bDist = length(bVec.xy);
-      float bInf = exp(-pow(bDist / 0.34, 2.0)) * uBurstPower;
-      if (bInf > 0.005) {
-        vec3 bDir = normalize(vec3(bVec.xy, 0.32 + (seed - 0.5) * 0.6) + vec3(1e-4));
-        vec3 bCurl = curlNoise(pos * 4.2 + vec3(uTime * 0.9, seed * 3.0, 0.0));
-        float burstVar = 0.6 + 0.9 * fract(seed * 5.17);
-        acc += (bDir * 9.5 + bCurl * 7.2) * bInf * burstVar;
+    // 5. Gentle click/tap surface ripple (NO full-body explosion!)
+    if (uRipplePower > 0.005) {
+      vec3 rVec = rest - uRipplePos;
+      float rDist = length(rVec.xy);
+      float rRing = exp(-pow((rDist - (1.0 - uRipplePower) * 0.18) / 0.065, 2.0)) * uRipplePower;
+      if (rRing > 0.005) {
+        vec3 rDir = normalize(vec3(rVec.xy, 0.45) + vec3(1e-4));
+        float zoneScale = mix(1.0, 0.48, faceStab);
+        acc += rDir * rRing * zoneScale * 1.15;
       }
     }
 
-    // 7. Continuous curl advection when already displaced / energized (keeps plumes flowing smoothly!)
-    if (energy > 0.04) {
-      vec3 wakeCurl = curlNoise(pos * 3.1 + vec3(uTime * 0.42, -uTime * 0.28, phase * 1.7));
-      acc += wakeCurl * energy * 3.2 * (0.4 + 0.6 * seed);
-    }
-
-    // Integrate velocity with smooth frame-rate-independent damping
+    // 6. Frame-rate-independent smooth damping (zero jitter, zero oscillation blowup)
     vel += acc * dt;
-    float dampBase = layer >= 1.5 ? 0.94 : mix(0.895, 0.928, clamp(energy * 1.2, 0.0, 1.0));
-    float damping = pow(dampBase, dt * 60.0);
-    vel *= damping;
+    float damp = pow(0.84, dt * 60.0);
+    vel *= damp;
 
-    // Soft speed limit to keep motion silky & cinematic (never chaotic explosions)
-    float spd = length(vel);
-    float maxSpd = 2.6;
-    if (spd > maxSpd) {
-      vel *= maxSpd / spd;
+    // Strict velocity cap
+    float vLen = length(vel);
+    if (vLen > 0.42) {
+      vel *= 0.42 / vLen;
     }
 
-    phase = fract(phase + dt * (0.2 + energy * 0.8));
+    phase = fract(phase + dt * 0.18);
     gl_FragColor = vec4(vel, phase);
   }
 `;
 
-// Position + Energy FBO shader
-export const POS_SIM_FRAG = /* glsl */ `
+// SYSTEM A — BOUNDED DISPLACEMENT POSITION & ENERGY SHADER
+// Soft-saturates displacement with tanh() so particles can NEVER leave the portrait!
+export const DISP_SIM_FRAG = /* glsl */ `
   precision highp float;
 
-  uniform sampler2D uPosTex;
+  uniform sampler2D uDispTex;
   uniform sampler2D uVelTex;
   uniform sampler2D uRestTex;
   uniform sampler2D uAttrTex;
@@ -292,75 +230,79 @@ export const POS_SIM_FRAG = /* glsl */ `
   uniform float uTime;
   uniform float uDt;
   uniform vec3 uMousePos;
-  uniform vec3 uMouseVel;
   uniform float uMouseActive;
-  uniform float uBurstPower;
-  uniform vec3 uBurstPos;
-  uniform float uIntro;
+  uniform vec3 uRipplePos;
+  uniform float uRipplePower;
 
   varying vec2 vUv;
 
+  // Smooth hyperbolic-tangent soft saturation (no abrupt wall clamp, zero jumps)
+  float softCap(float x, float maxVal) {
+    float e2 = exp(clamp(2.0 * x / max(maxVal, 1e-4), -16.0, 16.0));
+    return maxVal * ((e2 - 1.0) / (e2 + 1.0));
+  }
+
   void main() {
-    vec4 posData  = texture2D(uPosTex, vUv);
-    vec4 velData  = texture2D(uVelTex, vUv);
     vec4 restData = texture2D(uRestTex, vUv);
+    if (restData.w < 0.5) {
+      gl_FragColor = vec4(0.0);
+      return;
+    }
+
+    vec4 dispData = texture2D(uDispTex, vUv);
+    vec4 velData  = texture2D(uVelTex, vUv);
     vec4 attrData = texture2D(uAttrTex, vUv);
     vec4 normData = texture2D(uNormTex, vUv);
 
-    vec3 pos = posData.xyz;
-    float energy = posData.w;
+    vec3 disp = dispData.xyz;
+    float energy = dispData.w;
     vec3 vel = velData.xyz;
+
     vec3 rest = restData.xyz;
-    float layer = restData.w;
     float rimW = attrData.z;
-    float seed = attrData.w;
-    float faceMask = normData.w;
+    float faceStab = normData.w;
 
-    float dt = clamp(uDt, 0.004, 0.032);
-    pos += vel * dt;
+    float dt = clamp(uDt, 0.004, 0.028);
+    disp += vel * dt;
 
-    // Compute Igloo.inc-style luminous energy from displacement, velocity, cursor, wave & burst
-    float disp = length(pos - rest);
-    float spd = length(vel);
-    float targetEnergy = clamp(disp * 4.2 + spd * 1.15, 0.0, 1.0);
+    // Hard mathematical displacement envelope around permanent reference position:
+    // - Face (eyes/nose/lips): max 0.015 (~1.5% of portrait height!)
+    // - Body/hair/blazer:      max 0.026 (~2.6% of portrait height)
+    // - Outer rim edge:        max 0.038 (~3.8% of portrait height)
+    float maxDisp = mix(0.026, 0.015, faceStab) + rimW * 0.012;
+    float dLen = length(disp);
+    if (dLen > 1e-5) {
+      float capped = softCap(dLen, maxDisp);
+      disp *= capped / dLen;
+    }
 
-    // Subtle energy flash during cursor sweep
+    // Subtle metallic highlight energy (0..1) — NEVER triggers runaway feedback!
+    float moveE = clamp((dLen / maxDisp) * 0.72 + length(vel) * 1.45, 0.0, 1.0);
+
+    // Subtle sheen wave highlight along portrait edges
+    float waveT = fract(uTime / 5.4);
+    float wavePos = mix(-0.85, 0.85, waveT);
+    float waveCoord = rest.x * 0.72 + rest.y * 0.69;
+    float waveE = exp(-pow((waveCoord - wavePos) / 0.13, 2.0)) * sin(waveT * 3.14159265) * (0.20 + 0.42 * rimW);
+
+    // Localized cursor metallic highlight
+    float mE = 0.0;
     if (uMouseActive > 0.01) {
-      float mDist = length(pos.xy - uMousePos.xy);
-      float mFlash = exp(-pow(mDist / 0.17, 2.0)) * uMouseActive * (0.45 + length(uMouseVel.xy) * 2.2);
-      targetEnergy = max(targetEnergy, clamp(mFlash, 0.0, 1.0));
+      float mDist = length(rest.xy - uMousePos.xy);
+      mE = smoothstep(0.16, 0.0, mDist) * uMouseActive * 0.42;
     }
 
-    // Subtle flash during autonomous idle wave (highlights edges smoothly like silver rim shimmer)
-    float waveT = fract(uTime / 4.6);
-    float wavePos = mix(-0.92, 0.92, waveT);
-    float waveCoord = rest.x * 0.78 + rest.y * 0.62;
-    float waveBand = exp(-pow((waveCoord - wavePos) / 0.13, 2.0)) * sin(waveT * 3.14159265);
-    float rimWaveBoost = waveBand * (0.28 + 0.55 * rimW + 0.25 * (1.0 - faceMask)) * smoothstep(0.2, 0.9, uIntro);
-    targetEnergy = max(targetEnergy, rimWaveBoost * 0.65);
-
-    // Burst flash
-    if (uBurstPower > 0.01) {
-      float bDist = length(pos.xy - uBurstPos.xy);
-      float bFlash = exp(-pow(bDist / 0.30, 2.0)) * uBurstPower;
-      targetEnergy = max(targetEnergy, bFlash);
+    // Gentle click ripple highlight
+    float rE = 0.0;
+    if (uRipplePower > 0.01) {
+      float rDist = length(rest.xy - uRipplePos.xy);
+      rE = exp(-pow((rDist - (1.0 - uRipplePower) * 0.18) / 0.075, 2.0)) * uRipplePower * 0.65;
     }
 
-    // Intro coalescing shimmer
-    if (uIntro < 0.98) {
-      float introWave = (1.0 - uIntro) * (0.55 + 0.45 * sin(rest.y * 8.0 - uTime * 3.5 + seed * 4.0));
-      targetEnergy = max(targetEnergy, introWave * 0.75);
-    }
+    float targetE = clamp(max(max(moveE, waveE), max(mE, rE)), 0.0, 1.0);
+    float rate = targetE > energy ? 9.0 : 3.2;
+    energy = mix(energy, targetE, clamp(dt * rate, 0.0, 1.0));
 
-    // Fast attack, graceful silver-cooling decay
-    float rate = targetEnergy > energy ? 14.0 : 2.9;
-    energy = mix(energy, targetEnergy, clamp(dt * rate, 0.0, 1.0));
-
-    // Gently keep ambient dust bounded near silhouette
-    if (layer >= 1.5 && length(pos - rest) > 0.38) {
-      pos = mix(pos, rest, dt * 1.5);
-    }
-
-    gl_FragColor = vec4(pos, energy);
+    gl_FragColor = vec4(disp, energy);
   }
 `;
