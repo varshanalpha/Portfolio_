@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: #000000;
+    color: #ffffff;
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    overflow-x: hidden;
+  }
+}
+
+.font-display {
+  font-family: 'Montserrat', 'Inter', sans-serif;
+}
+
+.hero-title-gradient {
+  background: linear-gradient(
+    180deg,
+    #8e96a3 0%,
+    #b6becb 36%,
+    #dde4ef 72%,
+    #eef3fb 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.contact-btn {
+  position: relative;
+  border-radius: 9999px;
+  padding: 2px;
+  background: linear-gradient(
+    120deg,
+    #f5d0fe 0%,
+    #e879f9 22%,
+    #ffffff 50%,
+    #f472b6 76%,
+    #fdba74 100%
+  );
+  box-shadow:
+    0 0 18px rgba(192, 38, 211, 0.58),
+    0 0 38px rgba(147, 51, 234, 0.34),
+    inset 0 0 6px rgba(255, 255, 255, 0.35);
+  transition:
+    transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.contact-btn-inner {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: linear-gradient(
+    115deg,
+    #581c87 0%,
+    #7e22ce 26%,
+    #a21caf 56%,
+    #db2777 88%,
+    #be185d 100%
+  );
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.38);
+}
+
+.contact-btn-inner::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    105deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.28) 48%,
+    transparent 72%
+  );
+  transform: translateX(-130%);
+  transition: transform 0.7s cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.contact-btn:hover {
+  transform: translateY(-2px) scale(1.03);
+  box-shadow:
+    0 0 26px rgba(217, 70, 239, 0.8),
+    0 0 54px rgba(168, 85, 247, 0.48),
+    0 0 80px rgba(236, 72, 153, 0.24);
+}
+
+.contact-btn:hover .contact-btn-inner::after {
+  transform: translateX(130%);
+}
+
+.contact-btn:active {
+  transform: translateY(0px) scale(0.99);
+}
+
+.intro-accent-bar {
+  background: linear-gradient(180deg, #9333ea 0%, #c026d3 55%, #a855f7 100%);
+  box-shadow: 0 0 12px rgba(192, 38, 211, 0.65);
+}
+
+.nav-link-item {
+  position: relative;
+  transition:
+    color 0.25s ease,
+    text-shadow 0.25s ease,
+    opacity 0.25s ease;
+}
+
+.nav-link-item::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -6px;
+  width: 0;
+  height: 1.5px;
+  background: linear-gradient(90deg, transparent, #e2e8f0, transparent);
+  transform: translateX(-50%);
+  transition: width 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.nav-link-item:hover {
+  color: #ffffff;
+  text-shadow: 0 0 14px rgba(226, 232, 240, 0.65);
+}
+
+.nav-link-item:hover::after {
+  width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .contact-btn,
+  .contact-btn-inner::after,
+  .nav-link-item::after {
+    transition: none;
+  }
+}
