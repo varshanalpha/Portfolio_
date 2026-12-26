@@ -51,19 +51,11 @@ class WebGLErrorBoundary extends Component<
 function StaticFallback() {
   return (
     <div className="pointer-events-none absolute inset-0 flex items-end justify-center overflow-hidden">
-      <div className="relative h-[86%] aspect-[912/799] max-w-[106%]">
-        <img
-          src="/assets/portrait_rim.png"
-          alt=""
-          aria-hidden="true"
-          className="absolute inset-0 h-full w-full scale-[1.08] object-contain opacity-80 mix-blend-screen blur-md"
-        />
-        <img
-          src="/assets/portrait.png"
-          alt="Varshan portrait"
-          className="relative h-full w-full object-contain object-bottom drop-shadow-[0_0_24px_rgba(220,232,255,0.6)]"
-        />
-      </div>
+      <img
+        src="/assets/portrait.png"
+        alt="Varshan portrait"
+        className="h-[86%] max-w-[106%] object-contain object-bottom"
+      />
     </div>
   );
 }

@@ -9,13 +9,7 @@ import {
   PARTICLE_RENDER_FRAG,
   PARTICLE_RENDER_VERT,
 } from '../shaders/particleRender';
-import {
-  FALLBACK_PARTICLE_VERT,
-  LAYER_VERT,
-  OCCLUSION_CORE_FRAG,
-  OCCLUSION_CORE_VERT,
-  RIM_HALO_FRAG,
-} from '../shaders/coreShaders';
+import { FALLBACK_PARTICLE_VERT } from '../shaders/coreShaders';
 
 interface ParticleCloudData {
   surfTotal: number;
@@ -45,7 +39,6 @@ interface SilverParticleSceneProps {
 
 const PORTRAIT_ASPECT = 912 / 799; // exact cropped ratio (~1.14143)
 const MAGIC_HEADER = 0x56415253; // "VARS"
-
 const INTERACTION_RADIUS = 0.22;
 const INTERACTION_STRENGTH = 1.0;
 const RETURN_STRENGTH = 7.6;
@@ -83,6 +76,8 @@ function createSimTarget(size: number, type: THREE.TextureDataType): THREE.WebGL
   });
 }
 
+// Pure GPU Silver Particle Sculpture — ZERO backing image, ZERO dark silhouette mesh,
+// ZERO rim halo plane, ZERO shadows/outlines. ONLY metallic silver particles over pure black.
 export function SilverParticleScene({
   pointerRef,
   onReady,
@@ -90,11 +85,6 @@ export function SilverParticleScene({
   const { gl, size, camera } = useThree();
   const groupRef = useRef<THREE.Group>(null);
   const [cloud, setCloud] = useState<ParticleCloudData | null>(null);
-  const [textures, setTextures] = useState<{
-    portrait: THREE.Texture;
-    depth: THREE.Texture;
-    rim: THREE.Texture;
-  } | null>(null);
 
   const introRef = useRef(0);
   const smoothMouseRef = useRef(new THREE.Vector3(0, 0, 0));
@@ -114,24 +104,14 @@ export function SilverParticleScene({
   const ndcVec = useMemo(() => new THREE.Vector2(), []);
   const invMat = useMemo(() => new THREE.Matrix4(), []);
 
-  // Load v2 two-system binary & portrait textures once
+  // Load ONLY particles.bin — NO portrait image or mask texture is ever loaded into WebGL!
   useEffect(() => {
     let cancelled = false;
-    const loader = new THREE.TextureLoader();
 
-    Promise.all([
-      fetch('/assets/particles.bin').then((r) => r.arrayBuffer()),
-      loader.loadAsync('/assets/portrait.png'),
-      loader.loadAsync('/assets/portrait_depth.png'),
-      loader.loadAsync('/assets/portrait_rim.png'),
-    ])
-      .then(([buf, portraitTex, depthTex, rimTex]) => {
-        if (cancelled) {
-          portraitTex.dispose();
-          depthTex.dispose();
-          rimTex.dispose();
-          return;
-        }
+    fetch('/assets/particles.bin')
+      .then((r) => r.arrayBuffer())
+      .then((buf) => {
+        if (cancelled) return;
         const header = new Uint32Array(buf, 0, 8);
         if (header[0] !== MAGIC_HEADER || header[1] !== 2) {
           throw new Error('Invalid particles.bin v2 header');
@@ -141,7 +121,7 @@ export function SilverParticleScene({
         const texSize = header[4];
         const ambCount = header[5];
 
-        let offset = 32; // 8 uint32 bytes
+        let offset = 32;
         const surfLen = surfTotal * 4;
         const surfPos = new Float32Array(buf, offset, surfLen);
         offset += surfLen * 4;
@@ -157,12 +137,6 @@ export function SilverParticleScene({
         offset += ambLen * 4;
         const ambStyle = new Float32Array(buf, offset, ambLen);
 
-        portraitTex.colorSpace = THREE.NoColorSpace;
-        portraitTex.minFilter = THREE.LinearFilter;
-        portraitTex.magFilter = THREE.LinearFilter;
-        depthTex.colorSpace = THREE.NoColorSpace;
-        rimTex.colorSpace = THREE.NoColorSpace;
-
         setCloud({
           surfTotal,
           surfActive,
@@ -175,10 +149,9 @@ export function SilverParticleScene({
           ambDir,
           ambStyle,
         });
-        setTextures({ portrait: portraitTex, depth: depthTex, rim: rimTex });
       })
       .catch((err) => {
-        console.error('Failed loading particle assets:', err);
+        console.error('Failed loading particles.bin:', err);
       });
 
     return () => {
@@ -186,17 +159,9 @@ export function SilverParticleScene({
     };
   }, []);
 
+  // Subtle fade-in settle — portrait is immediately recognizable on frame 1
   useEffect(() => {
-    return () => {
-      textures?.portrait.dispose();
-      textures?.depth.dispose();
-      textures?.rim.dispose();
-    };
-  }, [textures]);
-
-  // Subtle fade-in settle — portrait is ALREADY formed & recognizable on frame 1!
-  useEffect(() => {
-    if (!cloud || !textures) return;
+    if (!cloud) return;
     onReady?.();
 
     const prefersReduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -217,7 +182,7 @@ export function SilverParticleScene({
     return () => {
       tween.kill();
     };
-  }, [cloud, textures, onReady]);
+  }, [cloud, onReady]);
 
   // Exact responsive framing matching hero screenshot
   const framing = useMemo(() => {
@@ -236,8 +201,8 @@ export function SilverParticleScene({
 
     const posY = -visibleH * 0.5 + portraitH * 0.5;
     const pxHeight = (portraitH / visibleH) * size.height;
-    // Balanced bead size: crisp granular metallic texture without blobbing/overexposure
-    const baseSize = THREE.MathUtils.clamp((pxHeight / 780) * 3.45, 2.0, 4.35);
+    // Balanced granular bead size for seamless pure-particle coverage without blobbing
+    const baseSize = THREE.MathUtils.clamp((pxHeight / 780) * 3.65, 2.1, 4.6);
 
     return {
       scale: portraitH,
@@ -246,9 +211,9 @@ export function SilverParticleScene({
     };
   }, [camera, size.width, size.height]);
 
-  // Build independent SYSTEM A (Surface) + SYSTEM B (Ambient) GPU resources
+  // Build independent SYSTEM A (Surface) + SYSTEM B (Ambient) pure-particle GPU systems
   const gpu = useMemo(() => {
-    if (!cloud || !textures) return null;
+    if (!cloud) return null;
 
     const { surfTotal, texSize, ambCount, surfPos, surfAttr, surfNorm, ambPos, ambDir, ambStyle } = cloud;
     const rtType = detectBestRTType(gl);
@@ -298,7 +263,7 @@ export function SilverParticleScene({
       uniforms: {
         uTime: { value: 0 },
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-        uBaseSize: { value: 3.2 },
+        uBaseSize: { value: 3.4 },
         uIntro: { value: 0 },
         uMouse: { value: new THREE.Vector3(0, 0, 0) },
         uInteractionRadius: { value: INTERACTION_RADIUS },
@@ -306,36 +271,7 @@ export function SilverParticleScene({
       },
     });
 
-    // Supporting Layers: Tight outer rim halo & permanent solid dark graphite undercoat
-    const rimMat = new THREE.ShaderMaterial({
-      vertexShader: LAYER_VERT,
-      fragmentShader: RIM_HALO_FRAG,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      uniforms: {
-        uRimTex: { value: textures.rim },
-        uPortraitTex: { value: textures.portrait },
-        uTime: { value: 0 },
-        uIntro: { value: 0 },
-        uMouseUv: { value: new THREE.Vector2(0.5, 0.5) },
-        uMouseActive: { value: 0 },
-      },
-    });
-
-    const coreMat = new THREE.ShaderMaterial({
-      vertexShader: OCCLUSION_CORE_VERT,
-      fragmentShader: OCCLUSION_CORE_FRAG,
-      transparent: true,
-      depthWrite: true,
-      uniforms: {
-        uDepthTex: { value: textures.depth },
-        uPortraitTex: { value: textures.portrait },
-        uIntro: { value: 0 },
-      },
-    });
-
-    // Verify actual framebuffer completeness on this GPU/driver before trusting FBO ping-pong!
+    // Verify actual framebuffer completeness on this GPU/driver
     let fboValid = false;
     if (useFBO) {
       const testRT = createSimTarget(16, rtType);
@@ -358,7 +294,7 @@ export function SilverParticleScene({
         uniforms: {
           uTime: { value: 0 },
           uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-          uBaseSize: { value: 3.4 },
+          uBaseSize: { value: 3.6 },
           uMouse: { value: new THREE.Vector3(0, 0, 0) },
           uMouseVelocity: { value: new THREE.Vector3(0, 0, 0) },
           uInteractionRadius: { value: INTERACTION_RADIUS },
@@ -374,15 +310,11 @@ export function SilverParticleScene({
         ambGeo,
         surfMat: fallbackMat,
         ambMat,
-        rimMat,
-        coreMat,
         dispose: () => {
           surfGeo.dispose();
           ambGeo.dispose();
           fallbackMat.dispose();
           ambMat.dispose();
-          rimMat.dispose();
-          coreMat.dispose();
         },
       };
     }
@@ -403,7 +335,6 @@ export function SilverParticleScene({
     normTex.magFilter = THREE.NearestFilter;
     normTex.needsUpdate = true;
 
-    // Ping-pong render targets for BOUNDED DISPLACEMENT & VELOCITY — initialized at EXACT ZERO!
     const dispRT = [createSimTarget(texSize, rtType), createSimTarget(texSize, rtType)];
     const velRT = [createSimTarget(texSize, rtType), createSimTarget(texSize, rtType)];
 
@@ -491,7 +422,7 @@ export function SilverParticleScene({
       uniforms: {
         uDispTex: { value: dispRT[0].texture },
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-        uBaseSize: { value: 3.4 },
+        uBaseSize: { value: 3.6 },
         uTime: { value: 0 },
         uIntro: { value: 0 },
         uLightDir: { value: new THREE.Vector2(0, 0) },
@@ -510,8 +441,6 @@ export function SilverParticleScene({
       ambGeo,
       surfMat,
       ambMat,
-      rimMat,
-      coreMat,
       simScene,
       simCam,
       quadMesh,
@@ -525,8 +454,6 @@ export function SilverParticleScene({
         ambGeo.dispose();
         surfMat.dispose();
         ambMat.dispose();
-        rimMat.dispose();
-        coreMat.dispose();
         quadGeo.dispose();
         copyMat.dispose();
         velSimMat.dispose();
@@ -541,7 +468,7 @@ export function SilverParticleScene({
         velRT[1].dispose();
       },
     };
-  }, [cloud, textures, gl]);
+  }, [cloud, gl]);
 
   useEffect(() => {
     return () => {
@@ -557,7 +484,7 @@ export function SilverParticleScene({
     const t = timeRef.current;
     const p = pointerRef.current;
 
-    // Gentle 3D sculptural tilt parallax (keeps silhouette centered and readable)
+    // Gentle 3D sculptural tilt parallax
     groupRef.current.rotation.y = THREE.MathUtils.lerp(groupRef.current.rotation.y, p.nx * 0.048, dt * 4.0);
     groupRef.current.rotation.x = THREE.MathUtils.lerp(groupRef.current.rotation.x, -p.ny * 0.028, dt * 4.0);
     groupRef.current.updateMatrixWorld();
@@ -585,7 +512,6 @@ export function SilverParticleScene({
       dt * (p.active > mouseActiveRef.current ? 12.0 : 3.2)
     );
 
-    // Gentle localized click ripple (NEVER triggers full-body explosion)
     if (p.clicked !== lastClickRef.current && p.clicked > 0) {
       lastClickRef.current = p.clicked;
       ndcVec.set(p.clickNx, p.clickNy);
@@ -599,17 +525,8 @@ export function SilverParticleScene({
     }
     ripplePowerRef.current = Math.max(0, ripplePowerRef.current - dt * 1.9);
 
-    const mouseUvX = THREE.MathUtils.clamp(smoothMouseRef.current.x / PORTRAIT_ASPECT + 0.5, 0, 1);
-    const mouseUvY = THREE.MathUtils.clamp(smoothMouseRef.current.y + 0.5, 0, 1);
     const dpr = Math.min(gl.getPixelRatio(), 2);
     const intro = introRef.current;
-
-    // Update rim halo & solid graphite undercoat
-    gpu.rimMat.uniforms.uTime.value = t;
-    gpu.rimMat.uniforms.uIntro.value = intro;
-    gpu.rimMat.uniforms.uMouseUv.value.set(mouseUvX, mouseUvY);
-    gpu.rimMat.uniforms.uMouseActive.value = mouseActiveRef.current;
-    gpu.coreMat.uniforms.uIntro.value = intro;
 
     // Update SYSTEM B: Ambient outer silhouette particles
     gpu.ambMat.uniforms.uTime.value = t;
@@ -694,21 +611,11 @@ export function SilverParticleScene({
       position={[0, framing.posY, 0]}
       scale={[framing.scale, framing.scale, framing.scale]}
     >
-      {/* Layer 1: Tight outer silhouette silver-white rim halo (exact 1:1 alignment) */}
-      <mesh position={[0, 0, -0.05]} renderOrder={0} material={gpu.rimMat}>
-        <planeGeometry args={[PORTRAIT_ASPECT, 1.0]} />
-      </mesh>
+      {/* SYSTEM A ONLY: 63,036 pure metallic silver surface particles (96.2%) — ZERO backing mesh or outline */}
+      <points geometry={gpu.surfGeo} material={gpu.surfMat} renderOrder={1} />
 
-      {/* Layer 2: Permanent solid dark graphite sculpted base (never disappears) */}
-      <mesh renderOrder={1} material={gpu.coreMat}>
-        <planeGeometry args={[PORTRAIT_ASPECT, 1.0, 96, 96]} />
-      </mesh>
-
-      {/* SYSTEM A: 63,036 anchored metallic silver surface particles (96.2%) */}
-      <points geometry={gpu.surfGeo} material={gpu.surfMat} renderOrder={2} />
-
-      {/* SYSTEM B: 2,500 restrained narrow-band silhouette ambient particles (3.8%) */}
-      <points geometry={gpu.ambGeo} material={gpu.ambMat} renderOrder={3} />
+      {/* SYSTEM B ONLY: 2,500 narrow-band silhouette ambient particles (3.8%) */}
+      <points geometry={gpu.ambGeo} material={gpu.ambMat} renderOrder={2} />
     </group>
   );
 }
