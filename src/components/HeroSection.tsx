@@ -102,45 +102,69 @@ export function HeroSection() {
     return () => ctx.revert();
   }, []);
 
-  // Pointer & touch interaction handlers for Igloo.inc-style swirling silver particles
-  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    const rect = heroRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
-    pointerRef.current.nx = nx;
-    pointerRef.current.ny = ny;
-    pointerRef.current.active = 1;
-
-    if (moveTimeoutRef.current !== null) {
-      window.clearTimeout(moveTimeoutRef.current);
-    }
-    // Smoothly calm down into autonomous shimmer wave after cursor pauses
-    moveTimeoutRef.current = window.setTimeout(() => {
-      pointerRef.current.active = 0.28;
-    }, 320);
-  }, []);
-
-  const handlePointerLeave = useCallback(() => {
-    if (moveTimeoutRef.current !== null) {
-      window.clearTimeout(moveTimeoutRef.current);
-    }
-    pointerRef.current.active = 0;
-  }, []);
-
-  const handlePointerDown = useCallback((e: React.PointerEvent<HTMLElement>) => {
-    // Do not fire particle shockwave when clicking interactive UI elements
-    const target = e.target as HTMLElement;
-    if (target.closest('a, button, input, textarea, [role="dialog"]')) return;
-    const rect = heroRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    pointerRef.current.clickNx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-    pointerRef.current.clickNy = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
-    pointerRef.current.clicked = performance.now();
-  }, []);
-
+  // Native window-level pointer tracking so zero child overlays or pointer-events CSS can block interaction
   useEffect(() => {
+    const onMove = (e: PointerEvent) => {
+      const rect = heroRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const inside =
+        e.clientX >= rect.left &&
+        e.clientX <= rect.right &&
+        e.clientY >= rect.top &&
+        e.clientY <= rect.bottom;
+      if (!inside) {
+        pointerRef.current.active = 0;
+        return;
+      }
+      pointerRef.current.nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerRef.current.ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      pointerRef.current.active = 1;
+
+      if (moveTimeoutRef.current !== null) {
+        window.clearTimeout(moveTimeoutRef.current);
+      }
+      // Smoothly settle back to exact original reference positions when cursor stops moving
+      moveTimeoutRef.current = window.setTimeout(() => {
+        pointerRef.current.active = 0;
+      }, 380);
+    };
+
+    const onLeave = () => {
+      if (moveTimeoutRef.current !== null) {
+        window.clearTimeout(moveTimeoutRef.current);
+      }
+      pointerRef.current.active = 0;
+    };
+
+    const onDown = (e: PointerEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('a, button, input, textarea, [role="dialog"]')) return;
+      const rect = heroRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      if (
+        e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom
+      ) {
+        return;
+      }
+      pointerRef.current.nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      pointerRef.current.ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+      pointerRef.current.active = 1;
+      pointerRef.current.clickNx = pointerRef.current.nx;
+      pointerRef.current.clickNy = pointerRef.current.ny;
+      pointerRef.current.clicked = performance.now();
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: true });
+    document.addEventListener('pointerleave', onLeave);
+    window.addEventListener('pointerdown', onDown, { passive: true });
+
     return () => {
+      window.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerleave', onLeave);
+      window.removeEventListener('pointerdown', onDown);
       if (moveTimeoutRef.current !== null) {
         window.clearTimeout(moveTimeoutRef.current);
       }
@@ -165,9 +189,6 @@ export function HeroSection() {
   return (
     <section
       ref={heroRef}
-      onPointerMove={handlePointerMove}
-      onPointerLeave={handlePointerLeave}
-      onPointerDown={handlePointerDown}
       className="relative h-[100svh] min-h-[560px] w-full overflow-hidden bg-black"
     >
       {/* Top Navigation Bar */}

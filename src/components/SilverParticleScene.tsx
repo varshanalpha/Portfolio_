@@ -46,6 +46,10 @@ interface SilverParticleSceneProps {
 const PORTRAIT_ASPECT = 912 / 799; // exact cropped ratio (~1.14143)
 const MAGIC_HEADER = 0x56415253; // "VARS"
 
+const INTERACTION_RADIUS = 0.22;
+const INTERACTION_STRENGTH = 1.0;
+const RETURN_STRENGTH = 7.6;
+
 function detectBestRTType(gl: THREE.WebGLRenderer): THREE.TextureDataType | null {
   const ctx = gl.getContext();
   if (gl.capabilities.isWebGL2) {
@@ -296,7 +300,8 @@ export function SilverParticleScene({
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
         uBaseSize: { value: 3.2 },
         uIntro: { value: 0 },
-        uMousePos: { value: new THREE.Vector3(0, 0, 0) },
+        uMouse: { value: new THREE.Vector3(0, 0, 0) },
+        uInteractionRadius: { value: INTERACTION_RADIUS },
         uMouseActive: { value: 0 },
       },
     });
@@ -330,7 +335,19 @@ export function SilverParticleScene({
       },
     });
 
-    if (!useFBO) {
+    // Verify actual framebuffer completeness on this GPU/driver before trusting FBO ping-pong!
+    let fboValid = false;
+    if (useFBO) {
+      const testRT = createSimTarget(16, rtType);
+      const prev = gl.getRenderTarget();
+      gl.setRenderTarget(testRT);
+      const rawGl = gl.getContext();
+      fboValid = rawGl.checkFramebufferStatus(rawGl.FRAMEBUFFER) === rawGl.FRAMEBUFFER_COMPLETE;
+      gl.setRenderTarget(prev);
+      testRT.dispose();
+    }
+
+    if (!fboValid || rtType === null) {
       const fallbackMat = new THREE.ShaderMaterial({
         vertexShader: FALLBACK_PARTICLE_VERT,
         fragmentShader: PARTICLE_RENDER_FRAG,
@@ -342,7 +359,11 @@ export function SilverParticleScene({
           uTime: { value: 0 },
           uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
           uBaseSize: { value: 3.4 },
-          uMousePos: { value: new THREE.Vector3(0, 0, 0) },
+          uMouse: { value: new THREE.Vector3(0, 0, 0) },
+          uMouseVelocity: { value: new THREE.Vector3(0, 0, 0) },
+          uInteractionRadius: { value: INTERACTION_RADIUS },
+          uInteractionStrength: { value: INTERACTION_STRENGTH },
+          uReturnStrength: { value: RETURN_STRENGTH },
           uMouseActive: { value: 0 },
           uIntro: { value: 0 },
         },
@@ -430,8 +451,11 @@ export function SilverParticleScene({
         uNormTex: { value: normTex },
         uTime: { value: 0 },
         uDt: { value: 0.016 },
-        uMousePos: { value: new THREE.Vector3(0, 0, 0) },
-        uMouseVel: { value: new THREE.Vector3(0, 0, 0) },
+        uMouse: { value: new THREE.Vector3(0, 0, 0) },
+        uMouseVelocity: { value: new THREE.Vector3(0, 0, 0) },
+        uInteractionRadius: { value: INTERACTION_RADIUS },
+        uInteractionStrength: { value: INTERACTION_STRENGTH },
+        uReturnStrength: { value: RETURN_STRENGTH },
         uMouseActive: { value: 0 },
         uRipplePos: { value: new THREE.Vector3(0, 0, 0) },
         uRipplePower: { value: 0 },
@@ -449,7 +473,8 @@ export function SilverParticleScene({
         uNormTex: { value: normTex },
         uTime: { value: 0 },
         uDt: { value: 0.016 },
-        uMousePos: { value: new THREE.Vector3(0, 0, 0) },
+        uMouse: { value: new THREE.Vector3(0, 0, 0) },
+        uInteractionRadius: { value: INTERACTION_RADIUS },
         uMouseActive: { value: 0 },
         uRipplePos: { value: new THREE.Vector3(0, 0, 0) },
         uRipplePower: { value: 0 },
@@ -470,6 +495,12 @@ export function SilverParticleScene({
         uTime: { value: 0 },
         uIntro: { value: 0 },
         uLightDir: { value: new THREE.Vector2(0, 0) },
+        uMouse: { value: new THREE.Vector3(0, 0, 0) },
+        uMouseVelocity: { value: new THREE.Vector3(0, 0, 0) },
+        uInteractionRadius: { value: INTERACTION_RADIUS },
+        uInteractionStrength: { value: INTERACTION_STRENGTH },
+        uReturnStrength: { value: RETURN_STRENGTH },
+        uMouseActive: { value: 0 },
       },
     });
 
@@ -548,7 +579,11 @@ export function SilverParticleScene({
         .clampLength(0, 1.8);
     }
 
-    mouseActiveRef.current = THREE.MathUtils.lerp(mouseActiveRef.current, p.active, dt * 6.0);
+    mouseActiveRef.current = THREE.MathUtils.lerp(
+      mouseActiveRef.current,
+      p.active,
+      dt * (p.active > mouseActiveRef.current ? 12.0 : 3.2)
+    );
 
     // Gentle localized click ripple (NEVER triggers full-body explosion)
     if (p.clicked !== lastClickRef.current && p.clicked > 0) {
@@ -581,14 +616,19 @@ export function SilverParticleScene({
     gpu.ambMat.uniforms.uPixelRatio.value = dpr;
     gpu.ambMat.uniforms.uBaseSize.value = framing.baseSize;
     gpu.ambMat.uniforms.uIntro.value = intro;
-    gpu.ambMat.uniforms.uMousePos.value.copy(smoothMouseRef.current);
+    gpu.ambMat.uniforms.uMouse.value.copy(smoothMouseRef.current);
+    gpu.ambMat.uniforms.uInteractionRadius.value = INTERACTION_RADIUS;
     gpu.ambMat.uniforms.uMouseActive.value = mouseActiveRef.current;
 
     if (!gpu.useFBO) {
       gpu.surfMat.uniforms.uTime.value = t;
       gpu.surfMat.uniforms.uPixelRatio.value = dpr;
       gpu.surfMat.uniforms.uBaseSize.value = framing.baseSize;
-      gpu.surfMat.uniforms.uMousePos.value.copy(smoothMouseRef.current);
+      gpu.surfMat.uniforms.uMouse.value.copy(smoothMouseRef.current);
+      gpu.surfMat.uniforms.uMouseVelocity.value.copy(mouseVelRef.current);
+      gpu.surfMat.uniforms.uInteractionRadius.value = INTERACTION_RADIUS;
+      gpu.surfMat.uniforms.uInteractionStrength.value = INTERACTION_STRENGTH;
+      gpu.surfMat.uniforms.uReturnStrength.value = RETURN_STRENGTH;
       gpu.surfMat.uniforms.uMouseActive.value = mouseActiveRef.current;
       gpu.surfMat.uniforms.uIntro.value = intro;
       return;
@@ -603,8 +643,11 @@ export function SilverParticleScene({
     gpu.velSimMat.uniforms.uVelTex.value = gpu.velRT[readIdx].texture;
     gpu.velSimMat.uniforms.uTime.value = t;
     gpu.velSimMat.uniforms.uDt.value = dt;
-    gpu.velSimMat.uniforms.uMousePos.value.copy(smoothMouseRef.current);
-    gpu.velSimMat.uniforms.uMouseVel.value.copy(mouseVelRef.current);
+    gpu.velSimMat.uniforms.uMouse.value.copy(smoothMouseRef.current);
+    gpu.velSimMat.uniforms.uMouseVelocity.value.copy(mouseVelRef.current);
+    gpu.velSimMat.uniforms.uInteractionRadius.value = INTERACTION_RADIUS;
+    gpu.velSimMat.uniforms.uInteractionStrength.value = INTERACTION_STRENGTH;
+    gpu.velSimMat.uniforms.uReturnStrength.value = RETURN_STRENGTH;
     gpu.velSimMat.uniforms.uMouseActive.value = mouseActiveRef.current;
     gpu.velSimMat.uniforms.uRipplePos.value.copy(ripplePosRef.current);
     gpu.velSimMat.uniforms.uRipplePower.value = ripplePowerRef.current;
@@ -617,7 +660,8 @@ export function SilverParticleScene({
     gpu.dispSimMat.uniforms.uVelTex.value = gpu.velRT[writeIdx].texture;
     gpu.dispSimMat.uniforms.uTime.value = t;
     gpu.dispSimMat.uniforms.uDt.value = dt;
-    gpu.dispSimMat.uniforms.uMousePos.value.copy(smoothMouseRef.current);
+    gpu.dispSimMat.uniforms.uMouse.value.copy(smoothMouseRef.current);
+    gpu.dispSimMat.uniforms.uInteractionRadius.value = INTERACTION_RADIUS;
     gpu.dispSimMat.uniforms.uMouseActive.value = mouseActiveRef.current;
     gpu.dispSimMat.uniforms.uRipplePos.value.copy(ripplePosRef.current);
     gpu.dispSimMat.uniforms.uRipplePower.value = ripplePowerRef.current;
@@ -634,6 +678,12 @@ export function SilverParticleScene({
     gpu.surfMat.uniforms.uTime.value = t;
     gpu.surfMat.uniforms.uIntro.value = intro;
     gpu.surfMat.uniforms.uLightDir.value.set(p.nx, p.ny);
+    gpu.surfMat.uniforms.uMouse.value.copy(smoothMouseRef.current);
+    gpu.surfMat.uniforms.uMouseVelocity.value.copy(mouseVelRef.current);
+    gpu.surfMat.uniforms.uInteractionRadius.value = INTERACTION_RADIUS;
+    gpu.surfMat.uniforms.uInteractionStrength.value = INTERACTION_STRENGTH;
+    gpu.surfMat.uniforms.uReturnStrength.value = RETURN_STRENGTH;
+    gpu.surfMat.uniforms.uMouseActive.value = mouseActiveRef.current;
   });
 
   if (!gpu) return null;

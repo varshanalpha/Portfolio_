@@ -7,7 +7,7 @@ export const SIM_VERT = /* glsl */ `
   }
 `;
 
-// Smooth 3D Simplex Noise + Divergence-Free Curl Noise (bounded low-amplitude use only)
+// Smooth 3D Simplex Noise + Divergence-Free Curl Noise
 const SIMPLEX_CURL_GLSL = /* glsl */ `
   vec4 permute(vec4 x) {
     return mod(((x * 34.0) + 1.0) * x, 289.0);
@@ -96,24 +96,27 @@ const SIMPLEX_CURL_GLSL = /* glsl */ `
   }
 `;
 
-// SYSTEM A — BOUNDED DISPLACEMENT VELOCITY SHADER
-// Architecture: currentPosition = originalPosition + boundedDisplacement
-// - Stores DISPLACEMENT (relative to rest), NEVER unbounded absolute position.
-// - NO positive feedback loop between energy and spring/curl force.
-// - Every particle stays permanently anchored to its silhouette reference point.
+// SYSTEM A — BOUNDED MOUSE-REACTIVE VELOCITY SHADER
+// Guaranteed:
+//   - Clearly visible, immediate cursor repulsion + curl swirl + velocity wake!
+//   - ZERO runaway feedback loop (springK is constant & strong).
+//   - Smooth tanh() soft-cap keeps portrait silhouette intact at all times!
 export const VEL_SIM_FRAG = /* glsl */ `
   precision highp float;
 
   uniform sampler2D uDispTex;  // xyz = bounded displacement from rest, w = energy (0..1)
   uniform sampler2D uVelTex;   // xyz = velocity, w = phase
-  uniform sampler2D uRestTex;  // xyz = permanent reference position, w = active flag (1 or 0)
+  uniform sampler2D uRestTex;  // xyz = permanent reference position, w = active flag
   uniform sampler2D uAttrTex;  // x = lum, y = size, z = rimWeight, w = seed
   uniform sampler2D uNormTex;  // xyz = surface normal, w = faceStability
 
   uniform float uTime;
   uniform float uDt;
-  uniform vec3 uMousePos;
-  uniform vec3 uMouseVel;
+  uniform vec3 uMouse;
+  uniform vec3 uMouseVelocity;
+  uniform float uInteractionRadius;
+  uniform float uInteractionStrength;
+  uniform float uReturnStrength;
   uniform float uMouseActive;
   uniform vec3 uRipplePos;
   uniform float uRipplePower;
@@ -146,78 +149,77 @@ export const VEL_SIM_FRAG = /* glsl */ `
 
     float dt = clamp(uDt, 0.004, 0.028);
 
-    // 1. Subtle low-amplitude harmonic surface target offset (sculpture gently breathes)
-    // Face center barely moves (~0.001) so eyes/nose/lips remain razor sharp.
-    float t = uTime * 0.65 + seed * 6.283185;
-    float idleAmp = mix(0.0028, 0.0009, faceStab) + rimW * 0.0026;
-    vec3 microWave = curlNoise(rest * 3.1 + vec3(uTime * 0.14, -uTime * 0.11, 0.0));
+    // 1. Subtle breathing micro-oscillation so portrait feels subtly alive even when mouse rests
+    float t = uTime * 0.72 + seed * 6.283185;
+    float idleAmp = mix(0.0032, 0.0010, faceStab) + rimW * 0.0030;
+    vec3 microWave = curlNoise(rest * 3.0 + vec3(uTime * 0.16, -uTime * 0.12, 0.0));
     vec3 targetDisp = microWave * idleAmp + vec3(sin(t) * 0.0005, cos(t * 0.85) * 0.0005, 0.0);
 
-    // 2. Gentle traveling edge shimmer wave (subtle diagonal sheen every 5.4s)
-    // Only nudges the outer silhouette rim slightly — keeps face completely stable!
+    // 2. Subtle traveling sheen wave grazing outer silhouette edges
     float waveT = fract(uTime / 5.4);
     float wavePos = mix(-0.85, 0.85, waveT);
     float waveCoord = rest.x * 0.72 + rest.y * 0.69;
-    float waveBand = exp(-pow((waveCoord - wavePos) / 0.12, 2.0)) * sin(waveT * 3.14159265);
-    float edgeMask = clamp(rimW * 1.1 + (1.0 - faceStab) * 0.35, 0.0, 1.0);
+    float waveBand = exp(-pow((waveCoord - wavePos) / 0.13, 2.0)) * sin(waveT * 3.14159265);
+    float edgeMask = clamp(rimW * 1.15 + (1.0 - faceStab) * 0.35, 0.0, 1.0);
     if (waveBand > 0.02) {
       vec3 edgeOut = normalize(vec3(rest.x, rest.y * 0.35 + 0.12, 0.35) + vec3(1e-4));
-      targetDisp += (edgeOut * 0.65 + microWave * 0.35) * waveBand * edgeMask * 0.0075;
+      targetDisp += (edgeOut * 0.65 + microWave * 0.35) * waveBand * edgeMask * 0.011;
     }
 
-    // 3. ALWAYS-STRONG damped spring returning directly to targetDisp (ZERO weakening!)
-    float springK = mix(22.0, 34.0, faceStab) * mix(1.0, 0.78, rimW);
+    // 3. Constant damped spring returning directly to reference targetDisp (NEVER weakened!)
+    float springK = uReturnStrength * mix(1.0, 1.55, faceStab) * mix(1.0, 0.80, rimW);
     vec3 acc = (targetDisp - disp) * springK;
 
-    // 4. Controlled, localized cursor ripple (gentle liquid-silver sculpture response)
-    float mSpeed = min(length(uMouseVel.xy), 1.6);
+    // 4. VISIBLY RESPONSIVE localized cursor force (radial push + swirl + cursor velocity wake!)
+    float mSpeed = min(length(uMouseVelocity.xy), 2.5);
     if (uMouseActive > 0.01) {
-      vec3 dVec = rest - uMousePos;
+      vec3 dVec = rest - uMouse;
       float distXY = length(dVec.xy);
-      float radius = 0.145;
-      float inf = smoothstep(radius, 0.0, distXY) * uMouseActive;
-      if (inf > 0.005) {
-        vec3 radial = normalize(vec3(dVec.xy, 0.25 + surfN.z * 0.35) + vec3(1e-4));
-        vec3 swirl  = normalize(vec3(-dVec.y, dVec.x, 0.15) + vec3(1e-4));
-        vec3 cDir   = curlNoise(rest * 4.0 + vec3(uTime * 0.45, seed * 0.4, 0.0));
-        // Face receives softer displacement than hair/shoulders/rim to preserve identity
-        float zoneScale = mix(1.0, 0.46, faceStab) * (1.0 + rimW * 0.45);
-        float forceMag = (0.28 + mSpeed * 0.55) * inf * zoneScale;
-        acc += (radial * 0.38 + swirl * 0.26 + cDir * 0.36) * forceMag * 2.1;
-        acc += uMouseVel * inf * zoneScale * 0.52;
+      float radius = uInteractionRadius + min(mSpeed * 0.035, 0.055);
+      float inf = smoothstep(radius, 0.0, distXY);
+      inf = inf * inf * (1.6 - 0.6 * inf) * uMouseActive; // crisp punchy falloff
+
+      if (inf > 0.002) {
+        vec3 radial = normalize(vec3(dVec.xy, 0.24 + surfN.z * 0.28) + vec3(1e-4));
+        vec3 swirl  = normalize(vec3(-dVec.y, dVec.x, 0.18) + vec3(1e-4));
+        vec3 cDir   = curlNoise(rest * 3.8 + vec3(uTime * 0.52, seed * 0.5, 0.0));
+        // Face reacts smoothly (~0.52x) so ripple is clearly visible without distorting features;
+        // Hair/shoulders/blazer flow ~1.0–1.4x around the cursor!
+        float zoneScale = mix(1.05, 0.52, faceStab) * (1.0 + rimW * 0.38);
+        float forceMag = (0.95 + mSpeed * 1.45) * uInteractionStrength * inf * zoneScale;
+        acc += (radial * 0.52 + swirl * 0.26 + cDir * 0.28) * forceMag * 2.2;
+        acc += uMouseVelocity * uInteractionStrength * inf * zoneScale * 1.35;
       }
     }
 
-    // 5. Gentle click/tap surface ripple (NO full-body explosion!)
+    // 5. Localized click/tap silver ripple ring
     if (uRipplePower > 0.005) {
       vec3 rVec = rest - uRipplePos;
       float rDist = length(rVec.xy);
-      float rRing = exp(-pow((rDist - (1.0 - uRipplePower) * 0.18) / 0.065, 2.0)) * uRipplePower;
+      float rRing = exp(-pow((rDist - (1.0 - uRipplePower) * 0.24) / 0.075, 2.0)) * uRipplePower;
       if (rRing > 0.005) {
-        vec3 rDir = normalize(vec3(rVec.xy, 0.45) + vec3(1e-4));
-        float zoneScale = mix(1.0, 0.48, faceStab);
-        acc += rDir * rRing * zoneScale * 1.15;
+        vec3 rDir = normalize(vec3(rVec.xy, 0.42) + vec3(1e-4));
+        float zoneScale = mix(1.0, 0.55, faceStab);
+        acc += rDir * rRing * zoneScale * 2.6;
       }
     }
 
-    // 6. Frame-rate-independent smooth damping (zero jitter, zero oscillation blowup)
+    // 6. Smooth frame-rate-independent damping
     vel += acc * dt;
-    float damp = pow(0.84, dt * 60.0);
+    float damp = pow(0.875, dt * 60.0);
     vel *= damp;
 
-    // Strict velocity cap
     float vLen = length(vel);
-    if (vLen > 0.42) {
-      vel *= 0.42 / vLen;
+    if (vLen > 1.15) {
+      vel *= 1.15 / vLen;
     }
 
-    phase = fract(phase + dt * 0.18);
+    phase = fract(phase + dt * 0.22);
     gl_FragColor = vec4(vel, phase);
   }
 `;
 
 // SYSTEM A — BOUNDED DISPLACEMENT POSITION & ENERGY SHADER
-// Soft-saturates displacement with tanh() so particles can NEVER leave the portrait!
 export const DISP_SIM_FRAG = /* glsl */ `
   precision highp float;
 
@@ -229,14 +231,14 @@ export const DISP_SIM_FRAG = /* glsl */ `
 
   uniform float uTime;
   uniform float uDt;
-  uniform vec3 uMousePos;
+  uniform vec3 uMouse;
+  uniform float uInteractionRadius;
   uniform float uMouseActive;
   uniform vec3 uRipplePos;
   uniform float uRipplePower;
 
   varying vec2 vUv;
 
-  // Smooth hyperbolic-tangent soft saturation (no abrupt wall clamp, zero jumps)
   float softCap(float x, float maxVal) {
     float e2 = exp(clamp(2.0 * x / max(maxVal, 1e-4), -16.0, 16.0));
     return maxVal * ((e2 - 1.0) / (e2 + 1.0));
@@ -265,42 +267,39 @@ export const DISP_SIM_FRAG = /* glsl */ `
     float dt = clamp(uDt, 0.004, 0.028);
     disp += vel * dt;
 
-    // Hard mathematical displacement envelope around permanent reference position:
-    // - Face (eyes/nose/lips): max 0.015 (~1.5% of portrait height!)
-    // - Body/hair/blazer:      max 0.026 (~2.6% of portrait height)
-    // - Outer rim edge:        max 0.038 (~3.8% of portrait height)
-    float maxDisp = mix(0.026, 0.015, faceStab) + rimW * 0.012;
+    // Smooth hyperbolic-tangent displacement envelope (clearly visible yet strictly bounded!):
+    // - Face core:              max 0.044 (~34px silky ripple, snaps back crisp!)
+    // - Hair/shoulders/blazer:  max 0.092 (~72px graceful flowing parting wave!)
+    // - Outer rim edge:         max 0.118 (~92px wispy edge curl!)
+    float maxDisp = mix(0.092, 0.044, faceStab) + rimW * 0.026;
     float dLen = length(disp);
     if (dLen > 1e-5) {
       float capped = softCap(dLen, maxDisp);
       disp *= capped / dLen;
     }
 
-    // Subtle metallic highlight energy (0..1) — NEVER triggers runaway feedback!
-    float moveE = clamp((dLen / maxDisp) * 0.72 + length(vel) * 1.45, 0.0, 1.0);
+    // Metallic sheen energy (0..1)
+    float moveE = clamp((dLen / maxDisp) * 0.9 + length(vel) * 1.1, 0.0, 1.0);
 
-    // Subtle sheen wave highlight along portrait edges
     float waveT = fract(uTime / 5.4);
     float wavePos = mix(-0.85, 0.85, waveT);
     float waveCoord = rest.x * 0.72 + rest.y * 0.69;
     float waveE = exp(-pow((waveCoord - wavePos) / 0.13, 2.0)) * sin(waveT * 3.14159265) * (0.20 + 0.42 * rimW);
 
-    // Localized cursor metallic highlight
     float mE = 0.0;
     if (uMouseActive > 0.01) {
-      float mDist = length(rest.xy - uMousePos.xy);
-      mE = smoothstep(0.16, 0.0, mDist) * uMouseActive * 0.42;
+      float mDist = length(rest.xy - uMouse.xy);
+      mE = smoothstep(uInteractionRadius * 1.05, 0.0, mDist) * uMouseActive * 0.75;
     }
 
-    // Gentle click ripple highlight
     float rE = 0.0;
     if (uRipplePower > 0.01) {
       float rDist = length(rest.xy - uRipplePos.xy);
-      rE = exp(-pow((rDist - (1.0 - uRipplePower) * 0.18) / 0.075, 2.0)) * uRipplePower * 0.65;
+      rE = exp(-pow((rDist - (1.0 - uRipplePower) * 0.24) / 0.085, 2.0)) * uRipplePower * 0.85;
     }
 
     float targetE = clamp(max(max(moveE, waveE), max(mE, rE)), 0.0, 1.0);
-    float rate = targetE > energy ? 9.0 : 3.2;
+    float rate = targetE > energy ? 12.0 : 3.2;
     energy = mix(energy, targetE, clamp(dt * rate, 0.0, 1.0));
 
     gl_FragColor = vec4(disp, energy);
